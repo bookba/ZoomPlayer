@@ -44,8 +44,8 @@
 
 1. แก้ `VERSION` ใน `zoomplayer.lua` (เช่น `1.4.1`) ถ้าแก้ปุ่มลัด ให้รัน `python tools/gen_input.py`
 2. เขียนรายการสิ่งที่เปลี่ยนไว้ที่ `notes/v1.4.1.md`
-3. commit แล้ว push tag `v1.4.1` (`git tag v1.4.1 && git push origin v1.4.1`)
-   GitHub Actions จะทำไฟล์ zip ทั้งสองและสร้าง release ให้เอง (`.github/workflows/release.yml`)
+3. commit แล้ว push ขึ้น main  GitHub Actions จะทำไฟล์ zip ทั้งสองและสร้าง release `v1.4.1` ให้เอง
+   (`.github/workflows/release.yml` ถ้า release รุ่นนั้นมีอยู่แล้วจะข้ามไป)
    ถ้าเปลี่ยนรุ่น mpv ให้แก้ `tools/mpv-build.txt` และสร้างไฟล์เปล่า `notes/with-exe-v1.4.1`
    เพื่อให้ไฟล์อัปเดตมีตัวโปรแกรมใหม่ด้วย
 

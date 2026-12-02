@@ -1,9 +1,11 @@
-# Pushing a tag like v1.4.1 builds the two zips and publishes them as a GitHub release.
-# The installed players pick the release up by themselves (see "updates" in zoomplayer.lua).
+# When VERSION in zoomplayer.lua changes on main, this builds the two zips and publishes them as
+# release v<VERSION>. The installed players pick the release up by themselves (see "updates" in
+# zoomplayer.lua). It does nothing when that release already exists.
 name: release
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -11,14 +13,18 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check the tag matches VERSION in the script
+      - name: Read VERSION and skip if that release exists
+        id: v
         run: |
           v=$(grep -oP "^local VERSION = '\K[0-9.]+" ZoomPlayer/portable_config/scripts/zoomplayer.lua)
-          test "v$v" = "$TAG" || { echo "tag $TAG but VERSION is $v"; exit 1; }
+          echo "TAG=v$v" >> "$GITHUB_ENV"
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "release v$v already exists"; echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
       - name: Get mpv for Windows (shinchiro build)
+        if: steps.v.outputs.skip != '1'
         run: |
           mkdir -p mpv && cd mpv
           want=$(cat ../tools/mpv-build.txt)
@@ -27,10 +33,12 @@ jobs:
           7z x -y mpv-*.7z > /dev/null
           ls -l mpv.exe d3dcompiler_43.dll
       - name: Build the zips
+        if: steps.v.outputs.skip != '1'
         run: python3 tools/build.py --mpv-dir mpv $( [ -f notes/with-exe-$TAG ] && echo --with-exe )
       - name: Publish the release
+        if: steps.v.outputs.skip != '1'
         run: |
           notes=notes/$TAG.md
           [ -f "$notes" ] || { echo "ZoomPlayer ${TAG#v}" > /tmp/n.md; notes=/tmp/n.md; }
           gh release create "$TAG" dist/ZoomPlayer-Windows-64bit.zip dist/ZoomPlayer-update.zip \
-            --title "ZoomPlayer ${TAG#v}" --notes-file "$notes"
+            --target "$GITHUB_SHA" --title "ZoomPlayer ${TAG#v}" --notes-file "$notes"

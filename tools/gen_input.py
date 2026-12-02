@@ -45,6 +45,7 @@ B = [
  ("d", "script-message zp-compare"),
  ("i", "script-message zp-region-clear"), ("u", "script-message zp-adapt"), ("Ctrl+u", "script-message zp-viz"),
  ("p", "script-message zp-scaler"),
+ ("h", "script-message zp-browse"), ("PGUP", "playlist-prev"), ("PGDWN", "playlist-next"),
  ("o", "script-message zp-open"), ("Ctrl+o", "script-message zp-open"),
  ("F1", "script-message zp-preset normal"), ("F2", "script-message zp-preset clear"),
  ("F3", "script-message zp-preset dark"), ("F4", "script-message zp-preset deblur"),

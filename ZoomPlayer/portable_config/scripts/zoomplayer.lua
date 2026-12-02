@@ -8,7 +8,7 @@ local assdraw = require 'mp.assdraw'
 local IS_WIN = package.config:sub(1, 1) == '\\'
 
 -- this version; new ones are published as releases of this GitHub repository (see "updates" below)
-local VERSION = '1.4.1'
+local VERSION = '1.5.0'
 local REPO = 'bookba/ZoomPlayer'
 
 local function esc(s) return (tostring(s):gsub('\\', '\\\\'):gsub('{', '\\{'):gsub('}', '\\}')) end
@@ -25,6 +25,7 @@ local panelOn = false
 local saved = nil -- picture settings kept aside while showing the original
 local ST = { on = true } -- frame strip state (filled in below)
 local UPD = { busy = false, last = 0, installed = nil } -- update check state
+local BR -- folder browser state (filled in below)
 
 local ADJ = {
     { key = 'brightness', label = 'ความสว่าง', eq = true, st = 2, mn = -100, mx = 100, keys = 'Z  X' },
@@ -126,7 +127,7 @@ local STATE = mp.command_native({ 'expand-path', '~~/zoomplayer-state.json' })
 
 local function saveState()
     local t = { step = step, scaler = SCALERS[scalerIdx][1], panel = panelOn, adapt = S.adapt, strip = ST.on,
-                updateCheck = UPD.last, v = {} }
+                updateCheck = UPD.last, browseDir = BR and (BR.dir or BR.last), browseSort = BR and BR.sort, v = {} }
     for _, a in ipairs(ADJ) do
         t.v[a.key] = saved and saved[a.key] or getv(a.key)
     end
@@ -154,6 +155,8 @@ local function loadState()
     panelOn = t.panel == true
     if t.strip == false then ST.on = false end
     if type(t.updateCheck) == 'number' then UPD.last = t.updateCheck end
+    if BR and type(t.browseDir) == 'string' then BR.last = t.browseDir end
+    if BR and (t.browseSort == 'name' or t.browseSort == 'date') then BR.sort = t.browseSort end
     if t.adapt == 1 then S.adapt = 1; applyShader() end
 end
 
@@ -1228,7 +1231,7 @@ drawPanel = function()
     panel.res_x, panel.res_y = RW, RH
     local w = 430
     local x0, y0 = RW - w - 16, 12
-    local lh, fs = 19, 16
+    local lh, fs = 18, 16
     local rows = {}
     local function head(t) rows[#rows + 1] = { head = t } end
     local function row(l, v, k) rows[#rows + 1] = { l = l, v = v, k = k } end
@@ -1257,6 +1260,8 @@ drawPanel = function()
     row('แถบภาพเฟรม', ST.on and 'เปิด' or 'ปิด', 'J  (ขึ้นเมื่อหยุดภาพ)')
     local sp = mp.get_property_number('speed', 1)
     row('สโลว์โมชัน', sp < 0.999 and string.format('×%g', sp) or 'ปิด', 'G')
+    row('เลือกวีดีโอจากโฟลเดอร์', '', 'H')
+    row('คลิปก่อนหน้า / ถัดไป', '', 'PgUp  PgDn')
     row('เปิดไฟล์', '', 'O')
     row('จับภาพที่เห็น', '', 'Ctrl+S')
     row('เต็มจอ', '', 'F  ดับเบิลคลิก')
@@ -1306,7 +1311,7 @@ mp.observe_property('idle-active', 'bool', function(_, idle)
     if idle then
         hint.res_x, hint.res_y = 1280, 720
         hint.data = '{\\an5\\pos(640,330)\\fs44\\b1\\bord0\\shad0\\1c&HFFFFFF&}ZoomPlayer\\N' ..
-            '{\\fs24\\b0\\1c&HB0B0B0&}ลากไฟล์วีดีโอมาวางที่นี่ หรือกด O เพื่อเลือกไฟล์\\N' ..
+            '{\\fs24\\b0\\1c&HB0B0B0&}กด H เพื่อเลือกวีดีโอจากโฟลเดอร์ หรือลากไฟล์มาวางที่นี่\\N' ..
             'คลิกขวาหรือกด Tab เพื่อดูการตั้งค่าและปุ่มลัด'
         hint:update()
         stripHide()
@@ -1346,6 +1351,349 @@ local function openDialog()
     end)
 end
 mp.register_script_message('zp-open', openDialog)
+
+---------------------------------------------------------------- folder browser
+-- H opens a full-window list of the videos and folders in a folder (Downloads to begin with).
+-- One click on a video plays it, with the other videos of that folder queued around it
+-- (PgUp / PgDn go to the previous / next one); one click on a folder opens it.
+local VIDEO_EXT = {}
+for e in ('mp4 mkv mov avi wmv flv webm ts m2ts mts m4v 3gp 3g2 mpg mpeg vob dav h264 h265 hevc 264 265 ogv rmvb rm asf divx f4v mxf'):gmatch('%S+') do
+    VIDEO_EXT[e] = true
+end
+BR = { open = false, dir = nil, items = {}, top = 1, sel = 1, sort = 'date', buttons = {}, L = nil, err = nil }
+local browserOv = mp.create_osd_overlay('ass-events')
+browserOv.z = 20
+
+local function slashDir(p)
+    p = p:gsub('\\', '/')
+    if not p:find('/$') then p = p .. '/' end
+    return p
+end
+
+local function isDir(p) local i = p and utils.file_info(p); return i and i.is_dir end
+
+local function homeDir()
+    local h = os.getenv(IS_WIN and 'USERPROFILE' or 'HOME')
+    if h and h ~= '' and not h:find('[\128-\255]') and isDir(h) then return slashDir(h) end
+    -- a user name in Thai can come through garbled above; the desktop path from mpv is always right
+    local desk = (mp.command_native({ 'expand-path', '~~desktop/' }) or ''):gsub('[/\\]+$', '')
+    local up = utils.split_path(desk)
+    return up and slashDir(up) or nil
+end
+
+local function places()
+    local out, home = {}, homeDir()
+    local function add(label, p) if p and isDir(p) then out[#out + 1] = { label = label, path = slashDir(p) } end end
+    if home then add('ดาวน์โหลด', home .. 'Downloads') end
+    add('เดสก์ท็อป', mp.command_native({ 'expand-path', '~~desktop/' }))
+    if home then add('วีดีโอ', home .. 'Videos'); add('เอกสาร', home .. 'Documents') end
+    if IS_WIN then
+        for c in ('CDEFGHIJKLMNOPQRSTUVWXYZ'):gmatch('.') do
+            if isDir(c .. ':/') then out[#out + 1] = { label = c .. ':', path = c .. ':/' } end
+        end
+    else
+        add('/', '/')
+    end
+    return out
+end
+
+local function parentDir(d)
+    if not d then return nil end
+    local s = d:gsub('/+$', '')
+    if s == '' or s:find('^%a:$') then return nil end
+    local up = utils.split_path(s)
+    return up and up ~= '' and slashDir(up) or nil
+end
+
+local function natKey(s)
+    return s:lower():gsub('%d+', function(n) return string.format('%012d', tonumber(n) or 0) end)
+end
+
+local function scan()
+    BR.items, BR.err = {}, nil
+    if not BR.dir then return end
+    local dirs = utils.readdir(BR.dir, 'dirs')
+    local files = utils.readdir(BR.dir, 'files')
+    if not dirs and not files then BR.err = 'เปิดโฟลเดอร์นี้ไม่ได้'; return end
+    local ds, fs = {}, {}
+    for _, n in ipairs(dirs or {}) do
+        if not n:find('^[%.%$]') and n ~= 'System Volume Information' then
+            local info = utils.file_info(BR.dir .. n)
+            ds[#ds + 1] = { name = n, dir = true, path = BR.dir .. n .. '/', mtime = info and info.mtime or 0, key = natKey(n) }
+        end
+    end
+    for _, n in ipairs(files or {}) do
+        local ext = n:match('%.(%w+)$')
+        if ext and VIDEO_EXT[ext:lower()] then
+            local info = utils.file_info(BR.dir .. n)
+            fs[#fs + 1] = { name = n, path = BR.dir .. n, size = info and info.size or 0, mtime = info and info.mtime or 0, key = natKey(n) }
+        end
+    end
+    local byDate = BR.sort == 'date'
+    local function cmp(a, b)
+        if byDate and a.mtime ~= b.mtime then return a.mtime > b.mtime end
+        return a.key < b.key
+    end
+    table.sort(ds, function(a, b) return a.key < b.key end)
+    table.sort(fs, cmp)
+    for _, x in ipairs(ds) do BR.items[#BR.items + 1] = x end
+    BR.nVideos = #fs
+    for _, x in ipairs(fs) do BR.items[#BR.items + 1] = x end
+end
+
+local function fmtSize(b)
+    if b >= 1e9 then return string.format('%.1f GB', b / 1e9) end
+    if b >= 1e6 then return string.format('%.0f MB', b / 1e6) end
+    return string.format('%.0f KB', b / 1e3)
+end
+
+local function browserLayout()
+    local d = mp.get_property_native('osd-dimensions')
+    if not d or not d.w or d.w < 200 then return nil end
+    local W, H = d.w, d.h
+    local fs = math.max(14, math.min(30, math.floor(H / 34)))
+    local L = { W = W, H = H, fs = fs, x0 = math.floor(W * 0.05), x1 = math.floor(W * 0.95), y0 = math.floor(H * 0.05), y1 = math.floor(H * 0.95) }
+    L.rh = math.floor(fs * 1.6)
+    L.by = L.y0 + math.floor(fs * 2.6)            -- buttons row
+    L.ly0 = L.by + math.floor(fs * 2.3)           -- list top
+    L.ly1 = L.y1 - math.floor(fs * 2.0)           -- list bottom
+    L.rows = math.max(1, math.floor((L.ly1 - L.ly0) / L.rh))
+    return L
+end
+
+local function clampTop()
+    local L = BR.L
+    if not L then return end
+    BR.sel = math.max(1, math.min(#BR.items, BR.sel))
+    if BR.sel < BR.top then BR.top = BR.sel end
+    if BR.sel >= BR.top + L.rows then BR.top = BR.sel - L.rows + 1 end
+    BR.top = math.max(1, math.min(BR.top, math.max(1, #BR.items - L.rows + 1)))
+end
+
+local function textW(t, fs)
+    local n = 0
+    for _ in t:gmatch('[%z\1-\127\194-\244][\128-\191]*') do n = n + 1 end
+    return math.floor(n * fs * 0.52)
+end
+
+local function browserDraw()
+    if not BR.open then browserOv:remove(); return end
+    local L = browserLayout()
+    if not L then return end
+    BR.L = L
+    clampTop()
+    local fs = L.fs
+    local ass = assdraw.ass_new()
+    local function rect(color, alpha, x0, y0, x1, y1, r)
+        ass:new_event()
+        ass:append(string.format('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\1a&H%s&}', color, alpha))
+        ass:draw_start()
+        if r then ass:round_rect_cw(x0, y0, x1, y1, r) else ass:rect_cw(x0, y0, x1, y1) end
+        ass:draw_stop()
+    end
+    local function text(x, y, al, size, color, t, bold, clip)
+        ass:new_event()
+        ass:append(string.format('{\\an%d\\pos(%d,%d)\\fs%d\\b%d\\bord0\\shad0\\1c&H%s&%s}%s', al, x, y, size, bold and 1 or 0, color,
+            clip and string.format('\\clip(%d,%d,%d,%d)', clip[1], clip[2], clip[3], clip[4]) or '', esc(t)))
+    end
+    rect('000000', '30', 0, 0, L.W, L.H)
+    rect('1B1714', '08', L.x0, L.y0, L.x1, L.y1, 12)
+    -- title and folder
+    text(L.x0 + fs, L.y0 + math.floor(fs * 0.5), 7, math.floor(fs * 1.1), ACCENT, 'เลือกวีดีโอ', true)
+    local where = BR.dir and BR.dir:gsub('/$', '') or 'เลือกไดรฟ์'
+    text(L.x0 + fs * 7, L.y0 + math.floor(fs * 0.6), 7, fs, 'E0E0E0', where, false, { L.x0 + fs * 7, L.y0, L.x1 - fs, L.by - 4 })
+    -- buttons
+    BR.buttons = {}
+    local bx = L.x0 + fs
+    local bh = math.floor(fs * 1.7)
+    local function button(label, act, on)
+        local w = textW(label, fs) + fs
+        if bx + w > L.x1 - fs then return end
+        rect(on and '3A6B2A' or '3A3A3A', '00', bx, L.by, bx + w, L.by + bh, 6)
+        text(bx + w / 2, L.by + bh / 2, 5, fs, 'FFFFFF', label)
+        BR.buttons[#BR.buttons + 1] = { x0 = bx, x1 = bx + w, y0 = L.by, y1 = L.by + bh, act = act }
+        bx = bx + w + math.floor(fs * 0.4)
+    end
+    button('↑ ขึ้นไป', 'up')
+    button(BR.sort == 'date' and 'เรียง: ใหม่สุดก่อน' or 'เรียง: ชื่อ', 'sort')
+    local curPath = mp.get_property('path')
+    if curPath and not curPath:find('://') then
+        local cd = utils.split_path(curPath)
+        if cd and cd ~= '' then button('โฟลเดอร์คลิปนี้', { go = slashDir(cd) }) end
+    end
+    for _, p in ipairs(places()) do button(p.label, { go = p.path }, p.path == BR.dir) end
+    -- list
+    local cur = curPath and curPath:gsub('\\', '/')
+    if BR.err or #BR.items == 0 then
+        text(math.floor((L.x0 + L.x1) / 2), math.floor((L.ly0 + L.ly1) / 2), 5, fs, 'A0A0A0',
+            BR.err or (BR.dir and 'ไม่มีวีดีโอในโฟลเดอร์นี้' or 'เลือกไดรฟ์ด้านบน'))
+    end
+    local nameX = L.x0 + fs * 2.6
+    local infoX = L.x1 - fs
+    for k = 0, L.rows - 1 do
+        local i = BR.top + k
+        local it = BR.items[i]
+        if not it then break end
+        local y = L.ly0 + k * L.rh
+        if i == BR.sel then rect('3D3833', '00', L.x0 + fs * 0.5, y, L.x1 - fs * 0.5, y + L.rh - 2, 6) end
+        local cy = y + L.rh / 2
+        if it.dir then
+            rect('3FB6E6', '00', L.x0 + fs * 1.1, cy - fs * 0.35, L.x0 + fs * 2, cy + fs * 0.4, 2)
+            rect('3FB6E6', '00', L.x0 + fs * 1.1, cy - fs * 0.5, L.x0 + fs * 1.5, cy - fs * 0.3, 1)
+        else
+            ass:new_event()
+            ass:append(string.format('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&}', ACCENT))
+            ass:draw_start()
+            ass:move_to(L.x0 + fs * 1.2, cy - fs * 0.4)
+            ass:line_to(L.x0 + fs * 1.9, cy)
+            ass:line_to(L.x0 + fs * 1.2, cy + fs * 0.4)
+            ass:draw_stop()
+        end
+        local playing = cur and it.path == cur
+        local info = it.dir and '' or (fmtSize(it.size) .. '    ' .. os.date('%d/%m/%Y %H:%M', it.mtime))
+        local infoW = it.dir and 0 or textW(info, fs - 2) + fs
+        text(nameX, cy, 4, fs, playing and ACCENT or 'F0F0F0', it.name, playing, { nameX, y, infoX - infoW, y + L.rh })
+        if not it.dir then text(infoX, cy, 6, fs - 2, 'A0A0A0', info) end
+    end
+    -- scroll bar
+    if #BR.items > L.rows then
+        local h = L.ly1 - L.ly0
+        local th = math.max(fs, h * L.rows / #BR.items)
+        local ty = L.ly0 + (h - th) * (BR.top - 1) / (#BR.items - L.rows)
+        rect('5A5A5A', '00', L.x1 - fs * 0.45, ty, L.x1 - fs * 0.2, ty + th, 3)
+    end
+    text(L.x0 + fs, L.y1 - math.floor(fs * 0.6), 1, fs - 3, 'A9A29A',
+        string.format('วีดีโอ %d ไฟล์     คลิกเพื่อเล่น / เปิดโฟลเดอร์     ล้อเมาส์ หรือ ↑ ↓ เลื่อน     Enter เล่น     Backspace ขึ้นไป     Esc หรือ H ปิด', BR.nVideos or 0))
+    browserOv.res_x, browserOv.res_y = L.W, L.H
+    browserOv.data = ass.text
+    browserOv:update()
+end
+
+local function browseTo(dir, selectPath)
+    BR.dir = dir and slashDir(dir) or nil
+    BR.top, BR.sel = 1, 1
+    scan()
+    if selectPath then
+        selectPath = selectPath:gsub('\\', '/')
+        for i, it in ipairs(BR.items) do if it.path == selectPath then BR.sel = i end end
+    end
+    if BR.L then BR.top = math.max(1, BR.sel - math.floor(BR.L.rows / 2)) end
+    browserDraw()
+end
+
+local closeBrowser
+local function playFrom(i)
+    local vids, at = {}, nil
+    for _, it in ipairs(BR.items) do
+        if not it.dir then
+            vids[#vids + 1] = it.path
+            if it == BR.items[i] then at = #vids end
+        end
+    end
+    if not at then return end
+    closeBrowser()
+    -- the chosen video plays now; the others of the folder are queued in folder order around it
+    mp.commandv('loadfile', vids[at], 'replace')
+    for j = at + 1, #vids do mp.commandv('loadfile', vids[j], 'append') end
+    local n = #vids - at + 1
+    for j = 1, at - 1 do
+        mp.commandv('loadfile', vids[j], 'append')
+        mp.commandv('playlist-move', tostring(n + j - 1), tostring(j - 1))
+    end
+    mp.set_property_bool('pause', false)
+    if #vids > 1 then mp.osd_message(string.format('คลิป %d / %d   (PgUp / PgDn คลิปก่อนหน้า / ถัดไป)', at, #vids), 2.5) end
+end
+
+local function activate(i)
+    local it = BR.items[i]
+    if not it then return end
+    if it.dir then browseTo(it.path) else playFrom(i) end
+end
+
+local function goUp()
+    local cur = BR.dir
+    if not cur then return end
+    browseTo(parentDir(cur), cur:gsub('/$', '') .. '/')
+end
+
+local function rowAt(mx, my)
+    local L = BR.L
+    if not L or mx < L.x0 or mx > L.x1 or my < L.ly0 or my >= L.ly0 + L.rows * L.rh then return nil end
+    local i = BR.top + math.floor((my - L.ly0) / L.rh)
+    return BR.items[i] and i or nil
+end
+
+local function browserClick()
+    local mx, my = mp.get_mouse_pos()
+    for _, b in ipairs(BR.buttons) do
+        if mx >= b.x0 and mx <= b.x1 and my >= b.y0 and my <= b.y1 then
+            if b.act == 'up' then goUp()
+            elseif b.act == 'sort' then
+                BR.sort = BR.sort == 'date' and 'name' or 'date'
+                local keep = BR.items[BR.sel] and BR.items[BR.sel].path
+                browseTo(BR.dir, keep)
+                saveState()
+            else browseTo(b.act.go) end
+            return
+        end
+    end
+    local i = rowAt(mx, my)
+    if i then activate(i) end
+end
+
+local BR_KEYS = {
+    { 'MBTN_LEFT', browserClick }, { 'MBTN_LEFT_DBL', function() end },
+    { 'WHEEL_UP', function() BR.top = BR.top - 3; BR.sel = math.max(1, BR.sel - 3); browserDraw() end },
+    { 'WHEEL_DOWN', function() BR.top = BR.top + 3; BR.sel = BR.sel + 3; browserDraw() end },
+    { 'UP', function() BR.sel = BR.sel - 1; browserDraw() end, true },
+    { 'DOWN', function() BR.sel = BR.sel + 1; browserDraw() end, true },
+    { 'PGUP', function() BR.sel = BR.sel - (BR.L and BR.L.rows or 10); browserDraw() end, true },
+    { 'PGDWN', function() BR.sel = BR.sel + (BR.L and BR.L.rows or 10); browserDraw() end, true },
+    { 'HOME', function() BR.sel = 1; browserDraw() end }, { 'END', function() BR.sel = #BR.items; browserDraw() end },
+    { 'ENTER', function() activate(BR.sel) end }, { 'KP_ENTER', function() activate(BR.sel) end },
+    { 'BS', goUp }, { 'LEFT', goUp }, { 'RIGHT', function() if BR.items[BR.sel] and BR.items[BR.sel].dir then activate(BR.sel) end end },
+    { 'ESC', function() closeBrowser() end }, { 'h', function() closeBrowser() end }, { 'H', function() closeBrowser() end },
+    { '้', function() closeBrowser() end }, { 'MBTN_RIGHT', function() closeBrowser() end },
+}
+
+closeBrowser = function()
+    if not BR.open then return end
+    BR.open = false
+    for k, b in ipairs(BR_KEYS) do mp.remove_key_binding('zp-browser-' .. k) end
+    browserOv:remove()
+    if BR.dir then saveState() end
+    if mp.get_property_bool('pause') then stripUpdate('show') end
+end
+
+local function openBrowser()
+    if BR.open then closeBrowser(); return end
+    BR.open = true
+    stripHide()
+    for k, b in ipairs(BR_KEYS) do
+        mp.add_forced_key_binding(b[1], 'zp-browser-' .. k, b[2], { repeatable = b[3] == true })
+    end
+    local cur = mp.get_property('path')
+    local start, sel = nil, nil
+    if cur and not cur:find('://') then
+        local cd = utils.split_path(cur)
+        if cd and cd ~= '' and isDir(cd) then start, sel = cd, cur end
+    end
+    if not start and BR.last and isDir(BR.last) then start = BR.last end
+    if not start then
+        local p = places()
+        start = p[1] and p[1].path
+    end
+    BR.L = browserLayout()
+    browseTo(start, sel)
+end
+mp.register_script_message('zp-browse', openBrowser)
+
+mp.observe_property('mouse-pos', 'native', function(_, m)
+    if not BR.open or not m then return end
+    local i = rowAt(m.x, m.y)
+    if i and i ~= BR.sel then BR.sel = i; browserDraw() end
+end)
+mp.observe_property('osd-dimensions', 'native', function() if BR.open then browserDraw() end end)
 
 ---------------------------------------------------------------- updates
 -- Every few hours (and when F12 is pressed) the player asks GitHub for the latest release.
@@ -1472,5 +1820,5 @@ mp.add_timeout(5, function()
 end)
 -- opened by double-clicking the program itself: show the file picker right away
 mp.add_timeout(0.5, function()
-    if mp.get_property_number('playlist-count', 0) == 0 then openDialog() end
+    if mp.get_property_number('playlist-count', 0) == 0 then openBrowser() end
 end)

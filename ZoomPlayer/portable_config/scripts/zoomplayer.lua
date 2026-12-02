@@ -8,7 +8,7 @@ local assdraw = require 'mp.assdraw'
 local IS_WIN = package.config:sub(1, 1) == '\\'
 
 -- this version; new ones are published as releases of this GitHub repository (see "updates" below)
-local VERSION = '1.4.0'
+local VERSION = '1.4.1'
 local REPO = 'bookba/ZoomPlayer'
 
 local function esc(s) return (tostring(s):gsub('\\', '\\\\'):gsub('{', '\\{'):gsub('}', '\\}')) end
@@ -778,7 +778,7 @@ local function stripLayout()
     local gap = math.max(4, math.floor(W / 300))
     local right = panelOn and math.floor(W * 826 / 1280) or W
     local aw = math.max(24, math.floor(fs * 1.7))
-    local tw = math.floor((right - 40 - 2 * (aw + 3 * gap) - (n - 1) * gap) / n)
+    local tw = math.floor((right - 40 - 2 * (2 * aw + 4 * gap) - (n - 1) * gap) / n)
     local th = math.floor(tw / ar)
     local maxh = math.floor(H * 0.15)
     if th > maxh then th = maxh; tw = math.floor(th * ar) end
@@ -796,7 +796,7 @@ end
 local function xOf(L, i) return L.x0 + (i - 1) * (L.tw + L.gap) end
 
 local function box(L)
-    return L.x0 - L.aw - 3 * L.gap, L.y0 - L.fs - 14, L.x0 + L.total + L.aw + 3 * L.gap, L.y0 + L.th + L.labelH + 4
+    return L.x0 - 2 * L.aw - 4 * L.gap, L.y0 - L.fs - 14, L.x0 + L.total + 2 * L.aw + 4 * L.gap, L.y0 + L.th + L.labelH + 4
 end
 
 local function rowIndex(pos)
@@ -841,7 +841,7 @@ local function stripDraw()
     local hs = math.max(11, L.fs - 2)
     ass:new_event()
     ass:append(string.format('{\\an7\\pos(%d,%d)\\fs%d\\bord0\\shad0\\1c&HC8C8C8&}%s', bx0 + 12, by0 + 5, hs,
-        esc('คลิกภาพเพื่อไปที่เฟรมนั้น     ล้อเมาส์บนแถบ = ทีละเฟรม     ‹ ›  ดูเฟรมก่อนหน้า / ถัดไป     J  ซ่อนแถบ')))
+        esc('คลิกภาพเพื่อไปที่เฟรมนั้น     ล้อเมาส์บนแถบ = ทีละเฟรม     ‹ ›  ทีละเฟรม     « »  ดูเฟรมชุดก่อน / ถัดไป     J  ซ่อนแถบ')))
     if ST.busy then
         ass:new_event()
         ass:append(string.format('{\\an9\\pos(%d,%d)\\fs%d\\bord0\\shad0\\1c&H%s&}%s', bx1 - 12, by0 + 5, hs, ACCENT,
@@ -863,24 +863,31 @@ local function stripDraw()
                 L.fs - 2, on and 1 or 0, on and ACCENT or 'BDBDBD', fr))
         end
     end
-    -- arrows
+    -- buttons: next to the pictures one frame back / forward, outside them the previous / next set
     local cy = L.y0 + L.th / 2
-    local s = math.max(6, math.floor(L.aw * 0.28))
+    local s = math.max(6, math.floor(L.aw * 0.26))
     for _, side in ipairs({ -1, 1 }) do
-        local ax0 = side < 0 and (L.x0 - 2 * L.gap - L.aw) or (L.x0 + L.total + 2 * L.gap)
-        ass:new_event()
-        ass:append('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H3A3A3A&}')
-        ass:draw_start()
-        ass:round_rect_cw(ax0, L.y0, ax0 + L.aw, L.y0 + L.th, 6)
-        ass:draw_stop()
-        local cx = ax0 + L.aw / 2
-        ass:new_event()
-        ass:append('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&}')
-        ass:draw_start()
-        ass:move_to(cx - side * s * 0.6, cy - s)
-        ass:line_to(cx + side * s * 0.6, cy)
-        ass:line_to(cx - side * s * 0.6, cy + s)
-        ass:draw_stop()
+        for k = 1, 2 do -- 1: one frame, 2: whole set
+            local ax0 = side < 0 and (L.x0 - (k + 1) * L.gap - k * L.aw) or (L.x0 + L.total + (k + 1) * L.gap + (k - 1) * L.aw)
+            ass:new_event()
+            ass:append(string.format('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&}', k == 1 and '4A4A4A' or '333333'))
+            ass:draw_start()
+            ass:round_rect_cw(ax0, L.y0, ax0 + L.aw, L.y0 + L.th, 6)
+            ass:draw_stop()
+            local cx = ax0 + L.aw / 2
+            ass:new_event()
+            ass:append('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&}')
+            ass:draw_start()
+            for _, dx in ipairs(k == 1 and { 0 } or { -s * 0.55, s * 0.55 }) do
+                ass:move_to(cx + dx - side * s * 0.55, cy - s)
+                ass:line_to(cx + dx + side * s * 0.55, cy)
+                ass:line_to(cx + dx - side * s * 0.55, cy + s)
+            end
+            ass:draw_stop()
+            ass:new_event()
+            ass:append(string.format('{\\an8\\pos(%d,%d)\\fs%d\\bord0\\shad0\\1c&HBDBDBD&}%s', math.floor(cx), L.y0 + L.th + 4,
+                math.max(10, L.fs - 4), k == 1 and 'เฟรม' or 'ชุด'))
+        end
     end
     stripOv.res_x, stripOv.res_y = L.W, L.H
     stripOv.data = ass.text
@@ -1056,13 +1063,17 @@ stripHit = function(mx, my)
     local L = ST.L
     local bx0, by0, bx1, by1 = box(L)
     if mx < bx0 or mx > bx1 or my < by0 or my > by1 then return nil end
-    if mx < L.x0 - L.gap then return { kind = 'prev' } end
-    if mx > L.x0 + L.total + L.gap then return { kind = 'next' } end
+    if mx < L.x0 - 2.5 * L.gap - L.aw then return { kind = 'prev' } end
+    if mx < L.x0 - L.gap then return { kind = 'fprev' } end
+    if mx > L.x0 + L.total + 2.5 * L.gap + L.aw then return { kind = 'next' } end
+    if mx > L.x0 + L.total + L.gap then return { kind = 'fnext' } end
     local i = math.floor((mx - L.x0 + L.gap / 2) / (L.tw + L.gap)) + 1
     return { kind = 'thumb', i = math.max(1, math.min(L.n, i)) }
 end
 
 stripClick = function(hit)
+    if hit.kind == 'fprev' then frameStep(-1); return end
+    if hit.kind == 'fnext' then frameStep(1); return end
     local r = ST.row
     if not r or r.L ~= ST.L then return end
     if hit.kind == 'thumb' then

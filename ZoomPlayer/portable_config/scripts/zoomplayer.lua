@@ -8,7 +8,7 @@ local assdraw = require 'mp.assdraw'
 local IS_WIN = package.config:sub(1, 1) == '\\'
 
 -- this version; new ones are published as releases of this GitHub repository (see "updates" below)
-local VERSION = '1.5.0'
+local VERSION = '1.5.1'
 local REPO = 'bookba/ZoomPlayer'
 
 local function esc(s) return (tostring(s):gsub('\\', '\\\\'):gsub('{', '\\{'):gsub('}', '\\}')) end
@@ -1325,7 +1325,7 @@ Add-Type -AssemblyName System.Windows.Forms;
 $o = New-Object System.Windows.Forms.Form -Property @{TopMost=$true; ShowInTaskbar=$false};
 $d = New-Object System.Windows.Forms.OpenFileDialog;
 $d.Title = 'ZoomPlayer - Open video';
-$d.Filter = 'Video files|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.webm;*.ts;*.m2ts;*.mts;*.m4v;*.3gp;*.mpg;*.mpeg;*.vob;*.dav;*.h264;*.h265;*.hevc|All files|*.*';
+$d.Filter = 'Video files|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.webm;*.ts;*.m2ts;*.mts;*.m4v;*.3gp;*.mpg;*.mpeg;*.vob;*.dav;*.h264;*.h265;*.hevc;*.crdownload;*.octet-stream;*.part|All files|*.*';
 if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {
   [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false;
   [Console]::Write($d.FileName)
@@ -1356,8 +1356,10 @@ mp.register_script_message('zp-open', openDialog)
 -- H opens a full-window list of the videos and folders in a folder (Downloads to begin with).
 -- One click on a video plays it, with the other videos of that folder queued around it
 -- (PgUp / PgDn go to the previous / next one); one click on a folder opens it.
+-- crdownload / part: downloads Chrome / Firefox have not finished (or saved under that name);
+-- octet-stream: files saved from a site that sent no video type. mpv reads the content, not the name.
 local VIDEO_EXT = {}
-for e in ('mp4 mkv mov avi wmv flv webm ts m2ts mts m4v 3gp 3g2 mpg mpeg vob dav h264 h265 hevc 264 265 ogv rmvb rm asf divx f4v mxf'):gmatch('%S+') do
+for e in ('mp4 mkv mov avi wmv flv webm ts m2ts mts m4v 3gp 3g2 mpg mpeg vob dav h264 h265 hevc 264 265 ogv rmvb rm asf divx f4v mxf crdownload octet-stream part'):gmatch('%S+') do
     VIDEO_EXT[e] = true
 end
 BR = { open = false, dir = nil, items = {}, top = 1, sel = 1, sort = 'date', buttons = {}, L = nil, err = nil }
@@ -1423,7 +1425,7 @@ local function scan()
         end
     end
     for _, n in ipairs(files or {}) do
-        local ext = n:match('%.(%w+)$')
+        local ext = n:match('%.([%w%-]+)$')
         if ext and VIDEO_EXT[ext:lower()] then
             local info = utils.file_info(BR.dir .. n)
             fs[#fs + 1] = { name = n, path = BR.dir .. n, size = info and info.size or 0, mtime = info and info.mtime or 0, key = natKey(n) }

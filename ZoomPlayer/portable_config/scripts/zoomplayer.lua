@@ -8,7 +8,7 @@ local assdraw = require 'mp.assdraw'
 local IS_WIN = package.config:sub(1, 1) == '\\'
 
 -- this version; new ones are published as releases of this GitHub repository (see "updates" below)
-local VERSION = '1.5.1'
+local VERSION = '1.6.0'
 local REPO = 'bookba/ZoomPlayer'
 
 local function esc(s) return (tostring(s):gsub('\\', '\\\\'):gsub('{', '\\{'):gsub('}', '\\}')) end
@@ -26,6 +26,8 @@ local saved = nil -- picture settings kept aside while showing the original
 local ST = { on = true } -- frame strip state (filled in below)
 local UPD = { busy = false, last = 0, installed = nil } -- update check state
 local BR -- folder browser state (filled in below)
+-- touchpad: 'auto' tells a touchpad from a mouse wheel by its fine-grained steps; 'off' treats it as a wheel
+local TP = { mode = 'auto' }
 
 local ADJ = {
     { key = 'brightness', label = 'ความสว่าง', eq = true, st = 2, mn = -100, mx = 100, keys = 'Z  X' },
@@ -127,7 +129,7 @@ local STATE = mp.command_native({ 'expand-path', '~~/zoomplayer-state.json' })
 
 local function saveState()
     local t = { step = step, scaler = SCALERS[scalerIdx][1], panel = panelOn, adapt = S.adapt, strip = ST.on,
-                updateCheck = UPD.last, browseDir = BR and (BR.dir or BR.last), browseSort = BR and BR.sort, v = {} }
+                updateCheck = UPD.last, browseDir = BR and (BR.dir or BR.last), browseSort = BR and BR.sort, touchpad = TP.mode, v = {} }
     for _, a in ipairs(ADJ) do
         t.v[a.key] = saved and saved[a.key] or getv(a.key)
     end
@@ -158,6 +160,7 @@ local function loadState()
     if BR and type(t.browseDir) == 'string' then BR.last = t.browseDir end
     if BR and (t.browseSort == 'name' or t.browseSort == 'date') then BR.sort = t.browseSort end
     if t.adapt == 1 then S.adapt = 1; applyShader() end
+    if t.touchpad == 'auto' or t.touchpad == 'off' then TP.mode = t.touchpad end
 end
 
 ---------------------------------------------------------------- zoom and pan
@@ -299,12 +302,125 @@ local function resetView()
 end
 
 local frameStep -- defined with frame by frame
+local drag = nil -- mouse drag in progress (see "drag" below)
 mp.register_script_message('zp-wheel', function(d)
     local mx, my = mp.get_mouse_pos()
     d = tonumber(d)
     -- over the frame strip the wheel steps frames instead of zooming
     if stripHit(mx, my) then frameStep(d > 0 and -1 or 1); return end
     zoomAt(mx, my, 0.25 * d)
+end)
+
+-- Wheel and touchpad.
+-- A mouse wheel sends whole steps (scale 1 per notch); a touchpad sends many small fractional
+-- steps, and also sideways ones. mpv's own wheel smoothing is switched off in mpv.conf
+-- (input-preprocess-wheel=no) so a two-finger move can go diagonally; whole steps are counted here.
+--   mouse wheel                 zoom toward the cursor
+--   touchpad two-finger move    move the zoomed picture (zooms instead while the picture fits the window)
+--   touchpad pinch / Ctrl+wheel zoom toward the cursor (Windows sends a pinch as Ctrl + wheel)
+--   Shift + wheel / over strip  one frame per step
+local WH = { last = 0, touch = false, mode = nil, acc = {} }
+local GESTURE_GAP = 0.35 -- seconds without scrolling that end one gesture
+
+-- whole steps from fractional ones; the remainder carries over within one gesture
+local function wheelUnits(key, amount)
+    local a = (WH.acc[key] or 0) + amount
+    local n = a >= 0 and math.floor(a + 1e-6) or -math.floor(-a + 1e-6)
+    WH.acc[key] = a - n
+    return n
+end
+
+local function wheelPan(dx, dy)
+    local W, H, fw, fh = geom()
+    if not W then return end
+    if animTimer:is_enabled() then
+        -- a zoom is still easing in: finish it where it is so the pan does not fight it
+        animTimer:kill()
+        Z.zt, Z.anchor, Z.home = Z.z, nil, false
+    elseif not drag and not pushTimer:is_enabled() then
+        readView()
+    end
+    local s = 2 ^ Z.z
+    local Dw, Dh = fw * s, fh * s
+    Z.px = Z.px - dx / Dw
+    Z.py = Z.py - dy / Dh
+    clampPan(W, H, Dw, Dh)
+    pushSoon()
+end
+
+local function onWheel(e)
+    if e.event ~= 'press' and e.event ~= 'down' then return end
+    local name = e.key_name or ''
+    local scale = tonumber(e.scale) or 1
+    if scale <= 0 then return end
+    local base = name:match('WHEEL_%u+$')
+    if not base then return end
+    local ctrl, shift = name:find('Ctrl+', 1, true) ~= nil, name:find('Shift+', 1, true) ~= nil
+    local vertical = base == 'WHEEL_UP' or base == 'WHEEL_DOWN'
+    -- +1 up / right, -1 down / left
+    local dir = (base == 'WHEEL_UP' or base == 'WHEEL_RIGHT') and 1 or -1
+
+    local now = mp.get_time()
+    if now - WH.last > GESTURE_GAP then
+        WH.touch, WH.mode, WH.acc = false, nil, {}
+    end
+    WH.last = now
+    -- fractional steps or a sideways scroll: this gesture comes from a touchpad
+    if TP.mode == 'auto' and (not vertical or math.abs(scale - math.floor(scale + 0.5)) > 0.02) then
+        WH.touch = true
+    end
+
+    local mx, my = mp.get_mouse_pos()
+    if shift or stripHit(mx, my) then
+        if not vertical then return end
+        local n = wheelUnits('frame', -dir * scale)
+        while n ~= 0 do
+            local st = n > 0 and 1 or -1
+            frameStep(st)
+            n = n - st
+        end
+        return
+    end
+
+    if ctrl then
+        if vertical then zoomAt(mx, my, 0.5 * dir * scale) end
+        return
+    end
+
+    if not WH.touch then
+        if vertical then zoomAt(mx, my, 0.25 * dir * scale) end
+        return
+    end
+
+    -- touchpad two-finger move. Decided once per gesture: while the picture is bigger than the
+    -- window it moves the picture, otherwise it zooms (so zooming works without a pinch too).
+    if not WH.mode then
+        local W, H, fw, fh = geom()
+        if not W then return end
+        local zt = animTimer:is_enabled() and Z.zt or mp.get_property_number('video-zoom', 0)
+        local s = 2 ^ zt
+        WH.mode = (fw * s > W + 1 or fh * s > H + 1) and 'pan' or 'zoom'
+    end
+    if WH.mode == 'zoom' then
+        if vertical then zoomAt(mx, my, 0.25 * dir * scale) end
+        return
+    end
+    local _, H = geom()
+    if not H then return end
+    -- one wheel step moves about a twelfth of the window, like scrolling a page
+    local px = scale * H / 12
+    -- scrolls the way Windows scrolls a document: scrolling down shows the lower part of the picture
+    if vertical then wheelPan(0, -dir * px) else wheelPan(dir * px, 0) end
+end
+mp.add_key_binding(nil, 'wheel', onWheel, { complex = true })
+
+mp.register_script_message('zp-touchpad', function()
+    TP.mode = TP.mode == 'auto' and 'off' or 'auto'
+    mp.osd_message(TP.mode == 'auto'
+        and 'ทัชแพด: ใช้สองนิ้วเลื่อนภาพ  จีบนิ้วเพื่อซูม'
+        or 'ทัชแพด: ปิด (ใช้สองนิ้ว = ซูม เหมือนล้อเมาส์)', 2.5)
+    saveState()
+    if panelOn then drawPanel() end
 end)
 
 mp.register_script_message('zp-zoom', function(d)
@@ -437,7 +553,6 @@ mp.register_script_message('zp-viz', function()
 end)
 
 local stripClick -- defined with the frame strip
-local drag = nil
 local dragOnStrip = false
 mp.add_key_binding(nil, 'drag', function(e)
     if e.event == 'down' or e.event == 'press' then
@@ -489,7 +604,8 @@ end)
 -- keep the picture inside the window when the window is resized
 mp.observe_property('osd-dimensions', 'native', function()
     if stripUpdate then stripUpdate('layout') end
-    if animTimer:is_enabled() or drag then return end
+    -- (this also fires when the picture moves; skip it while a move is still waiting to be sent)
+    if animTimer:is_enabled() or drag or pushTimer:is_enabled() then return end
     local W, H, fw, fh = geom()
     if not W then return end
     readView()
@@ -1238,6 +1354,7 @@ drawPanel = function()
     local zoom = 2 ^ mp.get_property_number('video-zoom', 0)
     head('ภาพและการเล่น')
     row('ซูม', string.format('×%.1f', zoom), 'ล้อเมาส์  + −  0')
+    row('ทัชแพด', TP.mode == 'auto' and 'อัตโนมัติ' or 'ปิด', 'Ctrl+T')
     row('ข้ามทีละ', step .. ' วินาที', '← →   [ ] เปลี่ยน')
     row('วิธีขยายภาพ', SCALERS[scalerIdx][2], 'P')
     head(saved and 'ปรับภาพ (กำลังแสดงต้นฉบับ)' or 'ปรับภาพ')
@@ -1257,6 +1374,7 @@ drawPanel = function()
     row('เทียบต้นฉบับ', '', 'D')
     row('ลากเลื่อนภาพ', '', 'คลิกซ้ายค้างแล้วลาก')
     row('ทีละเฟรม', '', ',  .   Shift + ล้อเมาส์')
+    row('ทัชแพด: ซูม / เลื่อนภาพ', '', 'จีบนิ้ว   ใช้สองนิ้วลาก')
     row('แถบภาพเฟรม', ST.on and 'เปิด' or 'ปิด', 'J  (ขึ้นเมื่อหยุดภาพ)')
     local sp = mp.get_property_number('speed', 1)
     row('สโลว์โมชัน', sp < 0.999 and string.format('×%g', sp) or 'ปิด', 'G')
@@ -1643,10 +1761,26 @@ local function browserClick()
     if i then activate(i) end
 end
 
+-- a mouse notch scrolls 3 rows; a touchpad sends small fractional steps that add up to rows
+local brAcc, brLast = 0, 0
+local function browserWheel(e, dir)
+    if e.event ~= 'press' and e.event ~= 'down' then return end
+    local now = mp.get_time()
+    if now - brLast > 0.35 or (brAcc > 0) ~= (dir > 0) then brAcc = 0 end
+    brLast = now
+    brAcc = brAcc + dir * 3 * (tonumber(e.scale) or 1)
+    local n = brAcc >= 0 and math.floor(brAcc + 1e-6) or -math.floor(-brAcc + 1e-6)
+    if n == 0 then return end
+    brAcc = brAcc - n
+    BR.top = BR.top + n
+    BR.sel = math.max(1, BR.sel + n)
+    browserDraw()
+end
+
 local BR_KEYS = {
     { 'MBTN_LEFT', browserClick }, { 'MBTN_LEFT_DBL', function() end },
-    { 'WHEEL_UP', function() BR.top = BR.top - 3; BR.sel = math.max(1, BR.sel - 3); browserDraw() end },
-    { 'WHEEL_DOWN', function() BR.top = BR.top + 3; BR.sel = BR.sel + 3; browserDraw() end },
+    { 'WHEEL_UP', function(e) browserWheel(e, -1) end, 'complex' },
+    { 'WHEEL_DOWN', function(e) browserWheel(e, 1) end, 'complex' },
     { 'UP', function() BR.sel = BR.sel - 1; browserDraw() end, true },
     { 'DOWN', function() BR.sel = BR.sel + 1; browserDraw() end, true },
     { 'PGUP', function() BR.sel = BR.sel - (BR.L and BR.L.rows or 10); browserDraw() end, true },
@@ -1672,7 +1806,7 @@ local function openBrowser()
     BR.open = true
     stripHide()
     for k, b in ipairs(BR_KEYS) do
-        mp.add_forced_key_binding(b[1], 'zp-browser-' .. k, b[2], { repeatable = b[3] == true })
+        mp.add_forced_key_binding(b[1], 'zp-browser-' .. k, b[2], { repeatable = b[3] == true, complex = b[3] == 'complex' })
     end
     local cur = mp.get_property('path')
     local start, sel = nil, nil

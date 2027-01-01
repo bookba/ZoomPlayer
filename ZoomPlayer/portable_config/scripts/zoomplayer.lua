@@ -1,5 +1,6 @@
 -- ZoomPlayer: smooth zoom toward the cursor, drag to pan, seek steps, frame by frame with a
 -- clickable frame strip, picture adjustments with presets, a Thai settings panel and a file picker.
+-- Also a picture viewer: see "pictures" below.
 
 local mp = require 'mp'
 local utils = require 'mp.utils'
@@ -8,7 +9,7 @@ local assdraw = require 'mp.assdraw'
 local IS_WIN = package.config:sub(1, 1) == '\\'
 
 -- this version; new ones are published as releases of this GitHub repository (see "updates" below)
-local VERSION = '1.6.0'
+local VERSION = '1.7.0'
 local REPO = 'bookba/ZoomPlayer'
 
 local function esc(s) return (tostring(s):gsub('\\', '\\\\'):gsub('{', '\\{'):gsub('}', '\\}')) end
@@ -28,6 +29,10 @@ local UPD = { busy = false, last = 0, installed = nil } -- update check state
 local BR -- folder browser state (filled in below)
 -- touchpad: 'auto' tells a touchpad from a mouse wheel by its fine-grained steps; 'off' treats it as a wheel
 local TP = { mode = 'auto' }
+-- picture viewer state (functions are filled in under "pictures"). on: the open file is a picture;
+-- anim: it moves (GIF, animated WebP). Pictures keep their own adjustments (keep.image), so settings
+-- made for a dark clip do not change photos, and the other way round.
+local IMG = { on = false, anim = false, kind = 'video', keep = {}, slide = false, sec = 5, rot = 0, turn = 0 }
 
 local ADJ = {
     { key = 'brightness', label = 'ความสว่าง', eq = true, st = 2, mn = -100, mx = 100, keys = 'Z  X' },
@@ -73,18 +78,24 @@ end
 local ZOOM_CLEAN = 0.35
 local zoomedIn = false
 local function effDeblock()
-    if zoomedIn and not saved then return math.max(S.deblock, ZOOM_CLEAN) end
+    if zoomedIn and not saved and not IMG.on then return math.max(S.deblock, ZOOM_CLEAN) end
     return S.deblock
 end
 
 local debandOn, debandTh
 local function applyShader()
     local deblock = effDeblock()
+    local rx0, ry0, rx1, ry1 = S.rx0, S.ry0, S.rx1, S.ry1
+    -- the box is kept as seen on screen; the filter works on the picture before it is turned
+    if IMG.rot == 90 then rx0, ry0, rx1, ry1 = ry0, 1 - rx1, ry1, 1 - rx0
+    elseif IMG.rot == 180 then rx0, ry0, rx1, ry1 = 1 - rx1, 1 - ry1, 1 - rx0, 1 - ry0
+    elseif IMG.rot == 270 then rx0, ry0, rx1, ry1 = 1 - ry1, rx0, 1 - ry0, rx1 end
+    if IMG.syncFormat then IMG.syncFormat(deblock) end
     mp.set_property('glsl-shader-opts', string.format(
         'sharp=%.3f,deblur=%.3f,radius=%.2f,noise=%.4f,deblock=%.3f,shadows=%.3f,highlights=%.3f,' ..
         'area=%d,rx0=%.4f,ry0=%.4f,rx1=%.4f,ry1=%.4f,adapt=%d,viz=%d',
         S.sharp, S.deblur, S.radius, S.noise, deblock, S.shadows, S.highlights,
-        S.area, S.rx0, S.ry0, S.rx1, S.ry1, S.adapt, S.viz))
+        S.area, rx0, ry0, rx1, ry1, S.adapt, S.viz))
     -- artifact reduction also smooths banding and blotches in flat areas on the GPU
     local on = deblock > 0.04
     if on ~= debandOn then
@@ -128,11 +139,16 @@ end
 local STATE = mp.command_native({ 'expand-path', '~~/zoomplayer-state.json' })
 
 local function saveState()
-    local t = { step = step, scaler = SCALERS[scalerIdx][1], panel = panelOn, adapt = S.adapt, strip = ST.on,
-                updateCheck = UPD.last, browseDir = BR and (BR.dir or BR.last), browseSort = BR and BR.sort, touchpad = TP.mode, v = {} }
+    local t = { step = step, scaler = SCALERS[scalerIdx][1], panel = panelOn, strip = ST.on,
+                updateCheck = UPD.last, browseDir = BR and (BR.dir or BR.last), browseSort = BR and BR.sort, touchpad = TP.mode,
+                slideSec = IMG.sec, browseShow = BR and BR.show }
+    local now = { adapt = S.adapt }
     for _, a in ipairs(ADJ) do
-        t.v[a.key] = saved and saved[a.key] or getv(a.key)
+        now[a.key] = saved and saved[a.key] or getv(a.key)
     end
+    t.v = IMG.kind == 'video' and now or IMG.keep.video
+    t.vImage = IMG.kind == 'image' and now or IMG.keep.image
+    t.adapt = t.v.adapt
     local json, err = utils.format_json(t)
     if not json then mp.msg.warn('state not saved: ' .. tostring(err) .. ' ' .. utils.to_string(t)); return end
     local f = io.open(STATE, 'w')
@@ -160,6 +176,13 @@ local function loadState()
     if BR and type(t.browseDir) == 'string' then BR.last = t.browseDir end
     if BR and (t.browseSort == 'name' or t.browseSort == 'date') then BR.sort = t.browseSort end
     if t.adapt == 1 then S.adapt = 1; applyShader() end
+    if type(t.vImage) == 'table' then
+        local v = { adapt = t.vImage.adapt == 1 and 1 or 0 }
+        for _, a in ipairs(ADJ) do v[a.key] = tonumber(t.vImage[a.key]) or DEFAULTS[a.key] end
+        IMG.keep.image = v
+    end
+    for _, x in ipairs(STEPS) do if x == t.slideSec then IMG.sec = x end end
+    if BR and (t.browseShow == 'video' or t.browseShow == 'image') then BR.show = t.browseShow end
     if t.touchpad == 'auto' or t.touchpad == 'off' then TP.mode = t.touchpad end
 end
 
@@ -279,7 +302,7 @@ local function startAnim()
     if not animTimer:is_enabled() then animTimer:resume() end
 end
 
-local function zoomAt(mx, my, delta)
+local function zoomAt(mx, my, delta, target)
     local W, H, fw, fh = geom()
     if not W then return end
     if not animTimer:is_enabled() then readView(); Z.zt = Z.z end
@@ -287,10 +310,11 @@ local function zoomAt(mx, my, delta)
     local Dw, Dh = fw * s, fh * s
     Z.anchor = { mx = mx, my = my, u = (mx - W / 2) / Dw + 0.5 - Z.px, v = (my - H / 2) / Dh + 0.5 - Z.py }
     Z.home = false
-    Z.zt = math.max(0, math.min(6, Z.zt + delta))
+    -- (below 0 only when a small picture is shown at its real size)
+    Z.zt = target or math.max(math.min(0, Z.zt), math.min(6, Z.zt + delta))
     if (Z.zt >= 1) ~= zoomedIn then zoomedIn = Z.zt >= 1; applyShader() end
     startAnim()
-    mp.osd_message(string.format('ซูม ×%.1f', 2 ^ Z.zt), 0.7)
+    mp.osd_message(target and 'ขนาดจริง 100%' or string.format('ซูม ×%.1f', 2 ^ Z.zt), 0.7)
 end
 
 local function resetView()
@@ -300,6 +324,20 @@ local function resetView()
     startAnim()
     mp.osd_message('พอดีจอ', 0.7)
 end
+
+-- real size: one picture pixel on one screen pixel, around the cursor; again: back to fit
+mp.register_script_message('zp-actual', function()
+    local W, H, fw = geom()
+    if not W then return end
+    local p = mp.get_property_native('video-out-params')
+    local dw = (p.rotate == 90 or p.rotate == 270) and p.dh or p.dw
+    local zt = math.min(6, math.log(dw / fw) / math.log(2))
+    local now = animTimer:is_enabled() and Z.zt or mp.get_property_number('video-zoom', 0)
+    if math.abs(now - zt) < 0.01 then resetView(); return end
+    local mx, my = mp.get_mouse_pos()
+    if mx <= 0 or my <= 0 or mx >= W or my >= H then mx, my = W / 2, H / 2 end
+    zoomAt(mx, my, 0, zt)
+end)
 
 local frameStep -- defined with frame by frame
 local drag = nil -- mouse drag in progress (see "drag" below)
@@ -563,6 +601,8 @@ mp.add_key_binding(nil, 'drag', function(e)
             stripClick(hit)
             return
         end
+        local side = IMG.arrowHit(mx, my)
+        if side then IMG.go(side); return end
     end
     if e.event == 'down' then
         animTimer:kill()
@@ -580,7 +620,7 @@ end, { complex = true })
 -- a double click on the frame strip is two clicks on pictures, not a switch to full screen
 mp.register_script_message('zp-dbl', function()
     local mx, my = mp.get_mouse_pos()
-    if stripHit(mx, my) then return end
+    if stripHit(mx, my) or IMG.arrowHit(mx, my) then return end
     mp.commandv('cycle', 'fullscreen')
 end)
 
@@ -682,7 +722,7 @@ local function setDirection(back, after)
 end
 
 local function backOk()
-    if F.noBack then return false end
+    if F.noBack or IMG.on then return false end
     local p = mp.get_property_native('video-params')
     -- 4K frames would overflow the reversal buffer, so very large videos use plain back-steps
     return p ~= nil and p.w ~= nil and p.h ~= nil and p.w * p.h <= 4200000
@@ -714,6 +754,7 @@ stepNow = function(dir)
 end
 
 frameStep = function(dir)
+    if IMG.on and not IMG.anim then IMG.go(dir, true); return end
     if not mp.get_property_number('time-pos') then return end
     -- while a step is running mpv is briefly unpaused: never touch pause then, or the step is cancelled
     if F.busy or F.switching then
@@ -774,7 +815,10 @@ local function play(want)
     end
     mp.set_property_bool('pause', not want)
 end
-mp.register_script_message('zp-play', function(v) if v == '1' then play(true) else play(nil) end end)
+mp.register_script_message('zp-play', function(v)
+    if IMG.on and (IMG.slide or not IMG.anim) then IMG.toggleSlide(); return end
+    if v == '1' then play(true) else play(nil) end
+end)
 
 -- the seek bar's play button unpauses directly; frame-step also unpauses for one frame,
 -- so only react when playback is still running a moment later
@@ -796,6 +840,7 @@ end)
 
 local SLOW = { 1, 0.5, 0.25, 0.1 }
 mp.register_script_message('zp-slowmo', function()
+    if IMG.on and not IMG.anim then return end
     local sp = mp.get_property_number('speed', 1)
     local nxt = SLOW[2]
     for i, v in ipairs(SLOW) do
@@ -821,15 +866,25 @@ local function seekBy(d)
     mp.osd_message(string.format('%s%d วินาที    %s / %s', d > 0 and '+' or '−', math.abs(d), fmtTime(target), fmtTime(dur)), 0.9)
 end
 
-mp.register_script_message('zp-seek', function(dir) seekBy(step * tonumber(dir)) end)
-mp.register_script_message('zp-seek-by', function(sec) seekBy(tonumber(sec)) end)
+mp.register_script_message('zp-seek', function(dir)
+    if IMG.on then IMG.go(tonumber(dir)) else seekBy(step * tonumber(dir)) end
+end)
+mp.register_script_message('zp-seek-by', function(sec)
+    sec = tonumber(sec)
+    if IMG.on and not IMG.anim then IMG.go(sec > 0 and 1 or -1) else seekBy(sec) end
+end)
 
 mp.register_script_message('zp-step', function(dir)
     local i = 3
-    for j, s in ipairs(STEPS) do if s == step then i = j end end
+    for j, s in ipairs(STEPS) do if s == (IMG.on and IMG.sec or step) then i = j end end
     i = math.max(1, math.min(#STEPS, i + tonumber(dir)))
-    step = STEPS[i]
-    mp.osd_message(string.format('ข้ามทีละ %d วินาที (กด ← →)', step), 1.2)
+    if IMG.on then
+        IMG.setSec(STEPS[i])
+        mp.osd_message(string.format('สไลด์โชว์: รูปละ %d วินาที   (Space เริ่ม / หยุด)', IMG.sec), 1.5)
+    else
+        step = STEPS[i]
+        mp.osd_message(string.format('ข้ามทีละ %d วินาที (กด ← →)', step), 1.2)
+    end
     saveState()
     if panelOn then drawPanel() end
 end)
@@ -1054,7 +1109,7 @@ local function stripRequest(start)
         full = utils.join_path(mp.get_property('working-directory', ''), path)
     end
     local fps = fpsOf()
-    local p = mp.get_property_native('video-params') or {}
+    local p = mp.get_property_native('video-out-params') or {}
     local chain = {}
     local rot = p.rotate or 0
     if rot == 90 then chain[#chain + 1] = 'transpose=clock'
@@ -1118,7 +1173,7 @@ local function stripCenter(pos)
 end
 
 local function stripWanted()
-    if not ST.on or mp.get_property_bool('idle-active') then return false end
+    if not ST.on or (IMG.on and not IMG.anim) or mp.get_property_bool('idle-active') then return false end
     if not mp.get_property_native('video-out-params') then return false end
     return (mp.get_property_number('duration', 0) or 0) > 0.3
 end
@@ -1250,6 +1305,7 @@ mp.observe_property('video-out-params', 'native', function(_, p)
 end)
 
 mp.register_script_message('zp-strip', function()
+    if IMG.on and not IMG.anim then return end
     ST.on = not ST.on
     if ST.on then
         stripUpdate('show')
@@ -1272,6 +1328,7 @@ mp.register_script_message('zp-shot', function()
     local hadStrip, hadPanel = ST.visible, panelOn
     if hadStrip then removePictures(); stripOv:remove() end
     if hadPanel then panelOn = false; drawPanel() end
+    IMG.hideArrows()
     mp.commandv('no-osd', 'screenshot', 'window')
     if hadPanel then panelOn = true; drawPanel() end
     if hadStrip then stripDraw() end
@@ -1347,17 +1404,25 @@ drawPanel = function()
     panel.res_x, panel.res_y = RW, RH
     local w = 430
     local x0, y0 = RW - w - 16, 12
-    local lh, fs = 18, 16
+    local fs = 16
     local rows = {}
     local function head(t) rows[#rows + 1] = { head = t } end
     local function row(l, v, k) rows[#rows + 1] = { l = l, v = v, k = k } end
     local zoom = 2 ^ mp.get_property_number('video-zoom', 0)
-    head('ภาพและการเล่น')
+    head(IMG.on and 'การดูรูปภาพ' or 'ภาพและการเล่น')
     row('ซูม', string.format('×%.1f', zoom), 'ล้อเมาส์  + −  0')
     row('ทัชแพด', TP.mode == 'auto' and 'อัตโนมัติ' or 'ปิด', 'Ctrl+T')
-    row('ข้ามทีละ', step .. ' วินาที', '← →   [ ] เปลี่ยน')
+    row('ขนาดจริง 100%', '', '9')
+    row('หมุนภาพ 90°', '', '4')
+    if IMG.on then
+        local n = mp.get_property_number('playlist-count', 1)
+        row('รูปก่อนหน้า / ถัดไป', string.format('%d / %d', mp.get_property_number('playlist-pos-1', 1), n), '←  →')
+        row('สไลด์โชว์', IMG.slide and 'เปิด' or 'ปิด', 'Space   [ ] ' .. IMG.sec .. ' วินาที')
+    else
+        row('ข้ามทีละ', step .. ' วินาที', '← →   [ ] เปลี่ยน')
+    end
     row('วิธีขยายภาพ', SCALERS[scalerIdx][2], 'P')
-    head(saved and 'ปรับภาพ (กำลังแสดงต้นฉบับ)' or 'ปรับภาพ')
+    head(saved and 'ปรับภาพ (กำลังแสดงต้นฉบับ)' or IMG.on and 'ปรับรูปภาพ (จำแยกจากวีดีโอ)' or 'ปรับภาพ')
     for _, a in ipairs(ADJ) do
         local v = saved and saved[a.key] or getv(a.key)
         local shown = fmtv(a, v)
@@ -1373,20 +1438,26 @@ drawPanel = function()
     head('ปุ่มลัด')
     row('เทียบต้นฉบับ', '', 'D')
     row('ลากเลื่อนภาพ', '', 'คลิกซ้ายค้างแล้วลาก')
-    row('ทีละเฟรม', '', ',  .   Shift + ล้อเมาส์')
+    local moving = not IMG.on or IMG.anim
+    if moving then row('ทีละเฟรม', '', ',  .   Shift + ล้อเมาส์') end
     row('ทัชแพด: ซูม / เลื่อนภาพ', '', 'จีบนิ้ว   ใช้สองนิ้วลาก')
-    row('แถบภาพเฟรม', ST.on and 'เปิด' or 'ปิด', 'J  (ขึ้นเมื่อหยุดภาพ)')
-    local sp = mp.get_property_number('speed', 1)
-    row('สโลว์โมชัน', sp < 0.999 and string.format('×%g', sp) or 'ปิด', 'G')
-    row('เลือกวีดีโอจากโฟลเดอร์', '', 'H')
-    row('คลิปก่อนหน้า / ถัดไป', '', 'PgUp  PgDn')
+    if moving then
+        row('แถบภาพเฟรม', ST.on and 'เปิด' or 'ปิด', 'J  (ขึ้นเมื่อหยุดภาพ)')
+        local sp = mp.get_property_number('speed', 1)
+        row('สโลว์โมชัน', sp < 0.999 and string.format('×%g', sp) or 'ปิด', 'G')
+    end
+    row('เลือกวีดีโอ / รูปจากโฟลเดอร์', '', 'H')
+    if not IMG.on then row('คลิปก่อนหน้า / ถัดไป', '', 'PgUp  PgDn') end
     row('เปิดไฟล์', '', 'O')
     row('จับภาพที่เห็น', '', 'Ctrl+S')
     row('เต็มจอ', '', 'F  ดับเบิลคลิก')
     row('ซ่อนแผงนี้', '', 'Tab  คลิกขวา')
     row('รุ่นโปรแกรม', UPD.installed and (VERSION .. ' → ' .. UPD.installed:gsub('^v', '')) or VERSION, 'F12 เช็กรุ่นใหม่')
-    local h = 0
-    for _, r in ipairs(rows) do h = h + (r.head and lh + 6 or lh) end
+    -- rows are spaced so the whole panel always fits the window height
+    local heads = 0
+    for _, r in ipairs(rows) do if r.head then heads = heads + 1 end end
+    local lh = math.min(18, (RH - 2 * y0 - 20 - 6 * heads) / #rows)
+    local h = #rows * lh + 6 * heads
     h = h + 20
     local ass = assdraw.ass_new()
     ass:new_event()
@@ -1429,7 +1500,7 @@ mp.observe_property('idle-active', 'bool', function(_, idle)
     if idle then
         hint.res_x, hint.res_y = 1280, 720
         hint.data = '{\\an5\\pos(640,330)\\fs44\\b1\\bord0\\shad0\\1c&HFFFFFF&}ZoomPlayer\\N' ..
-            '{\\fs24\\b0\\1c&HB0B0B0&}กด H เพื่อเลือกวีดีโอจากโฟลเดอร์ หรือลากไฟล์มาวางที่นี่\\N' ..
+            '{\\fs24\\b0\\1c&HB0B0B0&}กด H เพื่อเลือกวีดีโอหรือรูปภาพจากโฟลเดอร์ หรือลากไฟล์มาวางที่นี่\\N' ..
             'คลิกขวาหรือกด Tab เพื่อดูการตั้งค่าและปุ่มลัด'
         hint:update()
         stripHide()
@@ -1442,8 +1513,8 @@ local PS = [[
 Add-Type -AssemblyName System.Windows.Forms;
 $o = New-Object System.Windows.Forms.Form -Property @{TopMost=$true; ShowInTaskbar=$false};
 $d = New-Object System.Windows.Forms.OpenFileDialog;
-$d.Title = 'ZoomPlayer - Open video';
-$d.Filter = 'Video files|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.webm;*.ts;*.m2ts;*.mts;*.m4v;*.3gp;*.mpg;*.mpeg;*.vob;*.dav;*.h264;*.h265;*.hevc;*.crdownload;*.octet-stream;*.part|All files|*.*';
+$d.Title = 'ZoomPlayer - Open video or picture';
+$d.Filter = 'Videos and pictures|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.webm;*.ts;*.m2ts;*.mts;*.m4v;*.3gp;*.mpg;*.mpeg;*.vob;*.dav;*.h264;*.h265;*.hevc;*.crdownload;*.octet-stream;*.part;*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic;*.heif;*.hif;*.avif;*.jxl;*.jp2;*.tga;*.ico;*.psd;*.qoi;*.ppm;*.pgm;*.pnm|Videos|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.flv;*.webm;*.ts;*.m2ts;*.mts;*.m4v;*.3gp;*.mpg;*.mpeg;*.vob;*.dav;*.h264;*.h265;*.hevc;*.crdownload;*.octet-stream;*.part|Pictures|*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.apng;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic;*.heif;*.hif;*.avif;*.jxl;*.jp2;*.tga;*.ico;*.psd;*.qoi;*.ppm;*.pgm;*.pnm|All files|*.*';
 if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {
   [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false;
   [Console]::Write($d.FileName)
@@ -1452,7 +1523,7 @@ if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) {
 
 local dialogOpen = false
 local function openDialog()
-    if not IS_WIN then mp.osd_message('ลากไฟล์วีดีโอมาวางที่หน้าต่างนี้', 3); return end
+    if not IS_WIN then mp.osd_message('ลากไฟล์วีดีโอหรือรูปภาพมาวางที่หน้าต่างนี้', 3); return end
     if dialogOpen then return end
     dialogOpen = true
     mp.command_native_async({
@@ -1471,8 +1542,9 @@ end
 mp.register_script_message('zp-open', openDialog)
 
 ---------------------------------------------------------------- folder browser
--- H opens a full-window list of the videos and folders in a folder (Downloads to begin with).
--- One click on a video plays it, with the other videos of that folder queued around it
+-- H opens a full-window list of the videos, pictures and folders in a folder (Downloads to begin with).
+-- One click on a video plays it, with the other videos of that folder queued around it; a picture
+-- opens with the other pictures queued the same way
 -- (PgUp / PgDn go to the previous / next one); one click on a folder opens it.
 -- crdownload / part: downloads Chrome / Firefox have not finished (or saved under that name);
 -- octet-stream: files saved from a site that sent no video type. mpv reads the content, not the name.
@@ -1480,7 +1552,15 @@ local VIDEO_EXT = {}
 for e in ('mp4 mkv mov avi wmv flv webm ts m2ts mts m4v 3gp 3g2 mpg mpeg vob dav h264 h265 hevc 264 265 ogv rmvb rm asf divx f4v mxf crdownload octet-stream part'):gmatch('%S+') do
     VIDEO_EXT[e] = true
 end
-BR = { open = false, dir = nil, items = {}, top = 1, sel = 1, sort = 'date', buttons = {}, L = nil, err = nil }
+local IMAGE_EXT = {}
+for e in ('jpg jpeg jpe jfif png apng bmp gif webp tif tiff heic heif hif avif jxl jp2 tga ico psd qoi ppm pgm pnm'):gmatch('%S+') do
+    IMAGE_EXT[e] = true
+end
+local function isPicture(p)
+    local ext = (p or ''):match('%.(%w+)$')
+    return ext ~= nil and IMAGE_EXT[ext:lower()] == true
+end
+BR = { open = false, dir = nil, items = {}, top = 1, sel = 1, sort = 'date', show = 'all', buttons = {}, L = nil, err = nil }
 local browserOv = mp.create_osd_overlay('ass-events')
 browserOv.z = 20
 
@@ -1544,9 +1624,10 @@ local function scan()
     end
     for _, n in ipairs(files or {}) do
         local ext = n:match('%.([%w%-]+)$')
-        if ext and VIDEO_EXT[ext:lower()] then
+        local img = isPicture(n)
+        if (img and BR.show ~= 'video') or (not img and BR.show ~= 'image' and ext and VIDEO_EXT[ext:lower()]) then
             local info = utils.file_info(BR.dir .. n)
-            fs[#fs + 1] = { name = n, path = BR.dir .. n, size = info and info.size or 0, mtime = info and info.mtime or 0, key = natKey(n) }
+            fs[#fs + 1] = { name = n, img = img, path = BR.dir .. n, size = info and info.size or 0, mtime = info and info.mtime or 0, key = natKey(n) }
         end
     end
     local byDate = BR.sort == 'date'
@@ -1557,8 +1638,11 @@ local function scan()
     table.sort(ds, function(a, b) return a.key < b.key end)
     table.sort(fs, cmp)
     for _, x in ipairs(ds) do BR.items[#BR.items + 1] = x end
-    BR.nVideos = #fs
-    for _, x in ipairs(fs) do BR.items[#BR.items + 1] = x end
+    BR.nVideos, BR.nImages = 0, 0
+    for _, x in ipairs(fs) do
+        BR.items[#BR.items + 1] = x
+        if x.img then BR.nImages = BR.nImages + 1 else BR.nVideos = BR.nVideos + 1 end
+    end
 end
 
 local function fmtSize(b)
@@ -1619,9 +1703,9 @@ local function browserDraw()
     rect('000000', '30', 0, 0, L.W, L.H)
     rect('1B1714', '08', L.x0, L.y0, L.x1, L.y1, 12)
     -- title and folder
-    text(L.x0 + fs, L.y0 + math.floor(fs * 0.5), 7, math.floor(fs * 1.1), ACCENT, 'เลือกวีดีโอ', true)
+    text(L.x0 + fs, L.y0 + math.floor(fs * 0.5), 7, math.floor(fs * 1.1), ACCENT, 'เลือกวีดีโอ / รูปภาพ', true)
     local where = BR.dir and BR.dir:gsub('/$', '') or 'เลือกไดรฟ์'
-    text(L.x0 + fs * 7, L.y0 + math.floor(fs * 0.6), 7, fs, 'E0E0E0', where, false, { L.x0 + fs * 7, L.y0, L.x1 - fs, L.by - 4 })
+    text(L.x0 + fs * 11, L.y0 + math.floor(fs * 0.6), 7, fs, 'E0E0E0', where, false, { L.x0 + fs * 11, L.y0, L.x1 - fs, L.by - 4 })
     -- buttons
     BR.buttons = {}
     local bx = L.x0 + fs
@@ -1636,17 +1720,18 @@ local function browserDraw()
     end
     button('↑ ขึ้นไป', 'up')
     button(BR.sort == 'date' and 'เรียง: ใหม่สุดก่อน' or 'เรียง: ชื่อ', 'sort')
+    button(BR.show == 'video' and 'แสดง: วีดีโอ' or BR.show == 'image' and 'แสดง: รูปภาพ' or 'แสดง: ทั้งหมด', 'show')
     local curPath = mp.get_property('path')
     if curPath and not curPath:find('://') then
         local cd = utils.split_path(curPath)
-        if cd and cd ~= '' then button('โฟลเดอร์คลิปนี้', { go = slashDir(cd) }) end
+        if cd and cd ~= '' then button('โฟลเดอร์นี้', { go = slashDir(cd) }) end
     end
     for _, p in ipairs(places()) do button(p.label, { go = p.path }, p.path == BR.dir) end
     -- list
     local cur = curPath and curPath:gsub('\\', '/')
     if BR.err or #BR.items == 0 then
         text(math.floor((L.x0 + L.x1) / 2), math.floor((L.ly0 + L.ly1) / 2), 5, fs, 'A0A0A0',
-            BR.err or (BR.dir and 'ไม่มีวีดีโอในโฟลเดอร์นี้' or 'เลือกไดรฟ์ด้านบน'))
+            BR.err or (BR.dir and BR.show == 'video' and 'ไม่มีวีดีโอในโฟลเดอร์นี้' or BR.dir and BR.show == 'image' and 'ไม่มีรูปภาพในโฟลเดอร์นี้' or BR.dir and 'ไม่มีวีดีโอหรือรูปภาพในโฟลเดอร์นี้' or 'เลือกไดรฟ์ด้านบน'))
     end
     local nameX = L.x0 + fs * 2.6
     local infoX = L.x1 - fs
@@ -1660,6 +1745,17 @@ local function browserDraw()
         if it.dir then
             rect('3FB6E6', '00', L.x0 + fs * 1.1, cy - fs * 0.35, L.x0 + fs * 2, cy + fs * 0.4, 2)
             rect('3FB6E6', '00', L.x0 + fs * 1.1, cy - fs * 0.5, L.x0 + fs * 1.5, cy - fs * 0.3, 1)
+        elseif it.img then
+            -- a small landscape: frame, sun and hill
+            rect('E0A060', '00', L.x0 + fs * 1.1, cy - fs * 0.45, L.x0 + fs * 2.1, cy + fs * 0.45, 2)
+            ass:new_event()
+            ass:append('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&}')
+            ass:draw_start()
+            ass:move_to(L.x0 + fs * 1.2, cy + fs * 0.35)
+            ass:line_to(L.x0 + fs * 1.55, cy - fs * 0.15)
+            ass:line_to(L.x0 + fs * 2, cy + fs * 0.35)
+            ass:draw_stop()
+            rect('FFFFFF', '00', L.x0 + fs * 1.75, cy - fs * 0.33, L.x0 + fs * 1.95, cy - fs * 0.13, 1)
         else
             ass:new_event()
             ass:append(string.format('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&}', ACCENT))
@@ -1683,7 +1779,7 @@ local function browserDraw()
         rect('5A5A5A', '00', L.x1 - fs * 0.45, ty, L.x1 - fs * 0.2, ty + th, 3)
     end
     text(L.x0 + fs, L.y1 - math.floor(fs * 0.6), 1, fs - 3, 'A9A29A',
-        string.format('วีดีโอ %d ไฟล์     คลิกเพื่อเล่น / เปิดโฟลเดอร์     ล้อเมาส์ หรือ ↑ ↓ เลื่อน     Enter เล่น     Backspace ขึ้นไป     Esc หรือ H ปิด', BR.nVideos or 0))
+        string.format('วีดีโอ %d   รูปภาพ %d     คลิกเพื่อเปิด     ล้อเมาส์ หรือ ↑ ↓ เลื่อน     Enter เปิด     Backspace ขึ้นไป     Esc หรือ H ปิด', BR.nVideos or 0, BR.nImages or 0))
     browserOv.res_x, browserOv.res_y = L.W, L.H
     browserOv.data = ass.text
     browserOv:update()
@@ -1701,27 +1797,36 @@ local function browseTo(dir, selectPath)
     browserDraw()
 end
 
+-- queue the other files of a folder around paths[at], the one that is open or about to open
+local function queueAround(paths, at)
+    for j = at + 1, #paths do mp.commandv('loadfile', paths[j], 'append') end
+    local n = #paths - at + 1
+    for j = 1, at - 1 do
+        mp.commandv('loadfile', paths[j], 'append')
+        mp.commandv('playlist-move', tostring(n + j - 1), tostring(j - 1))
+    end
+end
+
 local closeBrowser
 local function playFrom(i)
-    local vids, at = {}, nil
+    local files, at = {}, nil
+    local chosen = BR.items[i]
     for _, it in ipairs(BR.items) do
-        if not it.dir then
-            vids[#vids + 1] = it.path
-            if it == BR.items[i] then at = #vids end
+        -- videos queue videos, pictures queue pictures
+        if not it.dir and it.img == chosen.img then
+            files[#files + 1] = it.path
+            if it == chosen then at = #files end
         end
     end
     if not at then return end
     closeBrowser()
-    -- the chosen video plays now; the others of the folder are queued in folder order around it
-    mp.commandv('loadfile', vids[at], 'replace')
-    for j = at + 1, #vids do mp.commandv('loadfile', vids[j], 'append') end
-    local n = #vids - at + 1
-    for j = 1, at - 1 do
-        mp.commandv('loadfile', vids[j], 'append')
-        mp.commandv('playlist-move', tostring(n + j - 1), tostring(j - 1))
-    end
+    -- the chosen file opens now; the others of the folder are queued in folder order around it
+    mp.commandv('loadfile', files[at], 'replace')
+    queueAround(files, at)
     mp.set_property_bool('pause', false)
-    if #vids > 1 then mp.osd_message(string.format('คลิป %d / %d   (PgUp / PgDn คลิปก่อนหน้า / ถัดไป)', at, #vids), 2.5) end
+    if #files > 1 and not chosen.img then
+        mp.osd_message(string.format('คลิป %d / %d   (PgUp / PgDn คลิปก่อนหน้า / ถัดไป)', at, #files), 2.5)
+    end
 end
 
 local function activate(i)
@@ -1752,6 +1857,10 @@ local function browserClick()
                 BR.sort = BR.sort == 'date' and 'name' or 'date'
                 local keep = BR.items[BR.sel] and BR.items[BR.sel].path
                 browseTo(BR.dir, keep)
+                saveState()
+            elseif b.act == 'show' then
+                BR.show = BR.show == 'all' and 'image' or BR.show == 'image' and 'video' or 'all'
+                browseTo(BR.dir, BR.items[BR.sel] and BR.items[BR.sel].path)
                 saveState()
             else browseTo(b.act.go) end
             return
@@ -1805,6 +1914,8 @@ local function openBrowser()
     if BR.open then closeBrowser(); return end
     BR.open = true
     stripHide()
+    IMG.hideArrows()
+    IMG.stopSlide()
     for k, b in ipairs(BR_KEYS) do
         mp.add_forced_key_binding(b[1], 'zp-browser-' .. k, b[2], { repeatable = b[3] == true, complex = b[3] == 'complex' })
     end
@@ -1830,6 +1941,324 @@ mp.observe_property('mouse-pos', 'native', function(_, m)
     if i and i ~= BR.sel then BR.sel = i; browserDraw() end
 end)
 mp.observe_property('osd-dimensions', 'native', function() if BR.open then browserDraw() end end)
+
+---------------------------------------------------------------- pictures
+-- Photos open like videos and share the zoom, drag, touchpad, adjustments and presets. On top of that:
+--   left / right (also PgUp / PgDn, , . and the arrows at the window edges)  previous / next picture
+--   Space  slideshow       4  turn 90 degrees       9  real size (also for videos)
+-- A picture opened on its own gets the other pictures of its folder queued around it, in name order.
+function IMG.hasNext() return mp.get_property_number('playlist-count', 0) > 1 end
+
+-- throttled: for held keys and the wheel, wait until the picture asked for last is on screen
+function IMG.go(d, throttled)
+    if throttled and IMG.waiting and mp.get_time() - IMG.waiting < 2 then return end
+    local n = mp.get_property_number('playlist-count', 0)
+    if n < 2 then mp.osd_message('ไม่มีรูปอื่นในโฟลเดอร์นี้', 1.2); return end
+    IMG.waiting = mp.get_time()
+    mp.set_property_number('playlist-pos', (mp.get_property_number('playlist-pos', 0) + d) % n)
+end
+
+mp.register_script_message('zp-clip', function(d)
+    d = tonumber(d)
+    if IMG.on then IMG.go(d) else mp.commandv(d > 0 and 'playlist-next' or 'playlist-prev') end
+end)
+
+-- slideshow: the time counts from when a picture is on screen, so slow files get their full time
+IMG.timer = mp.add_timeout(5, function() if IMG.slide then IMG.go(1) end end)
+IMG.timer:kill()
+function IMG.restartTimer()
+    IMG.timer:kill()
+    if IMG.slide then IMG.timer.timeout = IMG.sec; IMG.timer:resume() end
+end
+function IMG.stopSlide()
+    IMG.slide = false
+    IMG.timer:kill()
+end
+function IMG.setSec(sec)
+    IMG.sec = sec
+    IMG.restartTimer()
+end
+function IMG.toggleSlide()
+    if IMG.slide then
+        IMG.stopSlide()
+        mp.osd_message('หยุดสไลด์โชว์', 1)
+    elseif not IMG.hasNext() then
+        mp.osd_message('ไม่มีรูปอื่นในโฟลเดอร์นี้', 1.2)
+    else
+        IMG.slide = true
+        IMG.restartTimer()
+        mp.osd_message(string.format('สไลด์โชว์: รูปละ %d วินาที   ([ ] เปลี่ยนเวลา   Space หยุด)', IMG.sec), 2)
+    end
+    if panelOn then drawPanel() end
+end
+
+mp.register_script_message('zp-rotate', function()
+    if not mp.get_property_native('video-out-params') then return end
+    -- the deblur box turns with the picture
+    S.rx0, S.ry0, S.rx1, S.ry1 = 1 - S.ry1, S.rx0, 1 - S.ry0, S.rx1
+    ST.row = nil -- the frame strip needs new pictures
+    resetView()
+    IMG.turn = (IMG.turn + 90) % 360
+    if IMG.on then IMG.syncFormat(effDeblock()) else mp.set_property_number('video-rotate', IMG.turn) end
+    mp.osd_message('หมุนภาพ 90°', 0.8)
+end)
+
+-- Two small filters for pictures, each there only while it is needed.
+-- rgb:  the sharpening filter works on brightness, which RGB files (PNG, GIF, BMP...) do not store
+--       separately: those are converted while a sharpening or clean-up setting is on. (lavfi scale,
+--       because the player's own format filter made the dark parts darker in the conversion)
+-- turn: phone HEIC files are put together from tiles, and for those the player ignores both the
+--       rotation stored in the file (IMG.base, read by heicTurn) and the video-rotate option.
+IMG.vf = {}
+local function setFilter(name, want)
+    if IMG.vf[name] == want then return end
+    if IMG.vf[name] then mp.commandv('vf', 'remove', '@zp' .. name) end
+    IMG.vf[name] = want
+    if want then mp.commandv('vf', 'add', '@zp' .. name .. ':' .. want) end
+end
+function IMG.syncFormat(deblock)
+    local p = IMG.on and mp.get_property_native('video-params')
+    local rgb, turn
+    if p and p.colormatrix == 'rgb' and (S.sharp > 0 or S.deblur > 0 or deblock > 0 or S.viz > 0) then
+        rgb = 'lavfi=[scale=out_range=full:out_color_matrix=bt709,format=' ..
+            ((p.alpha and p.alpha ~= 'none') and 'yuva444p10' or 'yuv444p10') .. ']'
+    end
+    if IMG.base then
+        if IMG.base ~= 0 or IMG.turn ~= 0 then turn = 'format=rotate=' .. (IMG.base + IMG.turn) % 360 end
+    elseif p and IMG.turn ~= 0 then
+        turn = 'format=rotate=' .. ((p.rotate or 0) + IMG.turn) % 360
+    end
+    setFilter('rgb', rgb)
+    setFilter('turn', turn)
+end
+
+-- videos and pictures each keep their own adjustments
+function IMG.setKind(kind)
+    if kind == IMG.kind then return end
+    endCompareHook()
+    local now = { adapt = S.adapt }
+    for _, a in ipairs(ADJ) do now[a.key] = getv(a.key) end
+    IMG.keep[IMG.kind] = now
+    IMG.kind = kind
+    local v = IMG.keep[kind] or DEFAULTS
+    S.adapt, S.area, S.viz = v.adapt or 0, 0, 0
+    for _, a in ipairs(ADJ) do setv(a.key, v[a.key], true) end
+    applyShader()
+end
+
+local function queueFolder()
+    local path = mp.get_property('path', '')
+    if path:find('^%a[%w+.-]+://') or mp.get_property_number('playlist-count', 0) ~= 1 or not isPicture(path) then return end
+    local dir, name = utils.split_path(utils.join_path(mp.get_property('working-directory', ''), path))
+    local files = {}
+    for _, n in ipairs(utils.readdir(dir, 'files') or {}) do
+        if isPicture(n) and not n:find('^%.') then files[#files + 1] = { path = utils.join_path(dir, n), name = n, key = natKey(n) } end
+    end
+    table.sort(files, function(a, b) return a.key < b.key end)
+    local paths, at = {}, nil
+    for i, f in ipairs(files) do
+        paths[i] = f.path
+        if f.name == name then at = i end
+    end
+    if at then queueAround(paths, at) end
+end
+
+-- clockwise rotation (0, 90, 180, 270) a tiled HEIC file asks for; nil for any other file
+local function heicTurn(path)
+    if not path:lower():find('%.hei[cf]$') and not path:lower():find('%.hif$') then return nil end
+    local f = io.open(path, 'rb')
+    if not f then return nil end
+    local function num(s, i, n)
+        local v = 0
+        for k = i, i + n - 1 do v = v * 256 + (s:byte(k) or 0) end
+        return v
+    end
+    -- the boxes inside data[from..to]: calls fn(type, first, last) for each
+    local function boxes(data, from, to, fn)
+        while from + 7 <= to do
+            local size = num(data, from, 4)
+            if size == 0 then size = to - from + 1 end
+            if size < 8 then return end
+            fn(data:sub(from + 4, from + 7), from + 8, math.min(to, from + size - 1))
+            from = from + size
+        end
+    end
+    local meta
+    for _ = 1, 8 do -- the 'meta' box is one of the first in the file
+        local head = f:read(8)
+        if not head or #head < 8 then break end
+        local size = num(head, 1, 4)
+        if size < 8 then break end
+        if head:sub(5) == 'meta' then meta = size < 8e6 and f:read(size - 8) or nil; break end
+        f:seek('cur', size - 8)
+    end
+    f:close()
+    if not meta then return nil end
+    local primary, kinds, angles, ipma = nil, {}, {}, nil
+    boxes(meta, 5, #meta, function(t, a, b)
+        if t == 'pitm' then
+            primary = num(meta, a + 4, meta:byte(a) == 0 and 2 or 4)
+        elseif t == 'iinf' then
+            boxes(meta, a + (meta:byte(a) == 0 and 6 or 8), b, function(t2, c)
+                if t2 ~= 'infe' then return end
+                local w = meta:byte(c) == 3 and 4 or 2
+                kinds[num(meta, c + 4, w)] = meta:sub(c + 6 + w, c + 9 + w)
+            end)
+        elseif t == 'iprp' then
+            boxes(meta, a, b, function(t2, c, d)
+                if t2 == 'ipma' then ipma = ipma or c end
+                if t2 ~= 'ipco' then return end
+                local i = 0
+                boxes(meta, c, d, function(t3, e)
+                    i = i + 1
+                    if t3 == 'irot' then angles[i] = meta:byte(e) % 4 end
+                end)
+            end)
+        end
+    end)
+    if not primary or kinds[primary] ~= 'grid' or not ipma then return nil end
+    local idw, wide = meta:byte(ipma) == 0 and 2 or 4, meta:byte(ipma + 3) % 2 == 1
+    local at = ipma + 8
+    for _ = 1, num(meta, ipma + 4, 4) do
+        if at > #meta then break end
+        local id, n = num(meta, at, idw), meta:byte(at + idw) or 0
+        at = at + idw + 1
+        for _ = 1, n do
+            local prop = wide and num(meta, at, 2) % 32768 or num(meta, at, 1) % 128
+            at = at + (wide and 2 or 1)
+            if id == primary and angles[prop] then return (360 - 90 * angles[prop]) % 360 end
+        end
+    end
+    return 0
+end
+
+-- before a file opens: the window keeps its size from one picture to the next, and does not
+-- shrink to the size of a tiny picture
+mp.add_hook('on_load', 50, function()
+    local pic = isPicture(mp.get_property('path'))
+    mp.set_property('auto-window-resize', pic and IMG.on and 'no' or 'yes')
+    mp.set_property('autofit-smaller', pic and '60%x60%' or '')
+    mp.set_property('file-local-options/loop-file', pic and 'inf' or 'no')
+    mp.set_property_number('video-rotate', 0)
+    IMG.turn = 0
+    local ok, base = pcall(heicTurn, mp.get_property('path', ''))
+    IMG.base = ok and base or nil
+    setFilter('rgb', nil)
+    setFilter('turn', IMG.base and IMG.base ~= 0 and 'format=rotate=' .. IMG.base or nil)
+end)
+
+mp.register_event('file-loaded', function()
+    local t = mp.get_property_native('current-tracks/video')
+    IMG.on = t ~= nil and not t.albumart and (t.image == true or isPicture(mp.get_property('path')))
+    IMG.anim = IMG.on and not t.image
+    IMG.setKind(IMG.on and 'image' or 'video')
+    IMG.fresh = IMG.on
+    if IMG.on then
+        mp.set_property_bool('pause', false)
+        queueFolder()
+    else
+        IMG.stopSlide()
+        IMG.hideArrows()
+    end
+    -- a still picture has no use for the seek bar
+    local osc = IMG.on and not IMG.anim and 'never' or 'auto'
+    if osc ~= IMG.osc then
+        IMG.osc = osc
+        mp.commandv('script-message-to', 'osc', 'osc-visibility', osc, 'no-osd')
+    end
+    applyShader()
+    if panelOn then drawPanel() end
+end)
+
+mp.observe_property('video-out-params', 'native', function(_, p)
+    if not p or not p.dw then return end
+    local rot = p.rotate or 0
+    if rot ~= IMG.rot then IMG.rot = rot; applyShader() end
+    if not IMG.fresh then return end
+    IMG.fresh, IMG.waiting = false, nil
+    -- turning the picture or going to the next one leaves the window as it is
+    mp.add_timeout(0.3, function() if IMG.on then mp.set_property('auto-window-resize', 'no') end end)
+    IMG.restartTimer()
+    local w, h = p.dw, p.dh
+    if rot == 90 or rot == 270 then w, h = h, w end
+    mp.osd_message(string.format('%d / %d    %s    %d × %d', mp.get_property_number('playlist-pos-1', 1),
+        mp.get_property_number('playlist-count', 1), mp.get_property('filename', ''), w, h), 2)
+end)
+mp.observe_property('video-params', 'native', function(_, p)
+    if p and IMG.on then IMG.syncFormat(effDeblock()) end
+end)
+
+-- a file that cannot be opened: say so, and take it out of the queue so going back does not get stuck on it
+mp.register_event('end-file', function(e)
+    if e.reason ~= 'error' then return end
+    for i, x in ipairs(mp.get_property_native('playlist') or {}) do
+        if x.id == e.playlist_entry_id then
+            local _, name = utils.split_path(x.filename)
+            IMG.waiting = nil
+            mp.add_timeout(0.3, function() mp.osd_message('เปิดไฟล์นี้ไม่ได้: ' .. name, 3) end)
+            if isPicture(name) then mp.commandv('playlist-remove', tostring(i - 1)) end
+            return
+        end
+    end
+end)
+
+-- arrows at the left and right edge, shown while the mouse is near them
+local arrowsOv = mp.create_osd_overlay('ass-events')
+arrowsOv.z = 2
+IMG.shown = nil
+local function arrowBox(side)
+    local d = mp.get_property_native('osd-dimensions')
+    if not d or not d.w or d.w < 200 then return nil end
+    local right = panelOn and math.floor(d.w * 826 / 1280) or d.w
+    local s = math.max(44, math.min(90, math.floor(d.h / 10)))
+    local x = side < 0 and 12 or right - 12 - s
+    return x, (d.h - s) / 2, s, d, right
+end
+function IMG.hideArrows()
+    if IMG.shown then IMG.shown = nil; arrowsOv:remove() end
+end
+function IMG.arrowHit(mx, my)
+    if not IMG.on or BR.open or not IMG.hasNext() then return nil end
+    for _, side in ipairs({ -1, 1 }) do
+        local x, y, s = arrowBox(side)
+        if x and mx >= x and mx <= x + s and my >= y and my <= y + s then return side end
+    end
+end
+local arrowTimer = mp.add_timeout(2, function() IMG.hideArrows() end)
+arrowTimer:kill()
+mp.observe_property('mouse-pos', 'native', function(_, m)
+    if not m or not IMG.on then return end
+    local side
+    if m.hover ~= false and (m.x > 0 or m.y > 0) and not BR.open and not drag and not sel and IMG.hasNext() then
+        local _, _, s, d, right = arrowBox(-1)
+        if s and m.x < s * 2.5 then side = -1 elseif s and m.x > right - s * 2.5 and m.x < right then side = 1 end
+    end
+    if not side then IMG.hideArrows(); return end
+    local over = IMG.arrowHit(m.x, m.y) == side
+    local key = side * (over and 2 or 1)
+    arrowTimer:kill()
+    if not over then arrowTimer:resume() end
+    if key == IMG.shown then return end
+    IMG.shown = key
+    local x, y, s, d = arrowBox(side)
+    local ass = assdraw.ass_new()
+    ass:new_event()
+    ass:append(string.format('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H%s&\\1a&H%s&}', over and '3A6B2A' or '000000', over and '20' or '70'))
+    ass:draw_start()
+    ass:round_rect_cw(x, y, x + s, y + s, s / 2)
+    ass:draw_stop()
+    local cx, cy, a = x + s / 2 + side * s * 0.04, y + s / 2, s * 0.22
+    ass:new_event()
+    ass:append('{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HFFFFFF&}')
+    ass:draw_start()
+    ass:move_to(cx - side * a * 0.7, cy - a)
+    ass:line_to(cx + side * a * 0.9, cy)
+    ass:line_to(cx - side * a * 0.7, cy + a)
+    ass:draw_stop()
+    arrowsOv.res_x, arrowsOv.res_y = d.w, d.h
+    arrowsOv.data = ass.text
+    arrowsOv:update()
+end)
 
 ---------------------------------------------------------------- updates
 -- Every few hours (and when F12 is pressed) the player asks GitHub for the latest release.
